@@ -116,7 +116,7 @@ export class SubscriptionStore {
       userInfo: '',
       note: ''
     };
-    this.writeContent(id, content);
+    await this.writeContent(id, content);
     const state = this.loadState();
     state.subscriptions.push(profile);
     this.saveState(state);
@@ -136,13 +136,23 @@ export class SubscriptionStore {
     if (format === 'unsupported') {
       throw new Error('Unsupported subscription format');
     }
+    // Keep the previous YAML readable while the replacement is being written.
+    const tempId = id + '.' + this.newId() + '.tmp';
+    await this.writeContent(tempId, content);
     const state = this.loadState();
     const idx = this.findIndex(state, id);
     if (idx < 0) {
+      this.deleteContent(tempId);
       throw new Error('Subscription was deleted');
     }
+    // Publish without yielding between the deletion check and metadata update.
+    try {
+      fileIo.renameSync(this.contentPath(tempId), this.contentPath(id));
+    } catch (_err) {
+      this.deleteContent(tempId);
+      throw new Error('Failed to write subscription content');
+    }
     const profile = state.subscriptions[idx];
-    this.writeContent(id, content);
     profile.lastUpdated = new Date().toISOString();
     profile.byteSize = content.length;
     profile.detectedFormat = format;
@@ -180,31 +190,28 @@ export class SubscriptionStore {
   }
 
   private contentPath(id: string): string {
+    return this.context.filesDir + '/subscriptions/' + id + '.yaml';
+  }
+
+  private async writeContent(id: string, content: string): Promise<void> {
     const dir = this.context.filesDir + '/subscriptions';
     try {
-      fileIo.mkdirSync(dir, true);
+      await fileIo.mkdir(dir, true);
     } catch (_err) {
       throw new Error('Failed to prepare subscription storage');
     }
-    return dir + '/' + id + '.yaml';
-  }
-
-  private writeContent(id: string, content: string): void {
     const path = this.contentPath(id);
-    let fd = -1;
     try {
-      const f = fileIo.openSync(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
-      fd = f.fd;
-      fileIo.writeSync(fd, content);
-    } catch (_err) {
-      throw new Error('Failed to write subscription content');
-    } finally {
-      if (fd >= 0) {
-        try {
-          fileIo.closeSync(fd);
-        } catch (_err) {
-        }
+      const f: fileIo.File = await fileIo.open(path,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
+      try {
+        await fileIo.write(f.fd, content);
+      } finally {
+        await fileIo.close(f);
       }
+    } catch (_err) {
+      this.deleteContent(id);
+      throw new Error('Failed to write subscription content');
     }
   }
 
